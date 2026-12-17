@@ -1070,10 +1070,12 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+    input_modality_dependencies: RefCell<Vec<EntityId>>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct PrepaintStateIndex {
+    input_modality_dependencies_index: usize,
     hitboxes_index: usize,
     tooltips_index: usize,
     deferred_draws_index: usize,
@@ -1084,6 +1086,7 @@ pub(crate) struct PrepaintStateIndex {
 
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
+    input_modality_dependencies_index: usize,
     scene_index: usize,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_index: usize,
@@ -1129,10 +1132,12 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            input_modality_dependencies: RefCell::default(),
         }
     }
 
     pub(crate) fn clear(&mut self) {
+        self.input_modality_dependencies.get_mut().clear();
         self.element_states.clear();
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
@@ -1296,6 +1301,7 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    input_modality_observers: FxHashSet<EntityId>,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2446,6 +2452,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            input_modality_observers: FxHashSet::default(),
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -3764,12 +3771,46 @@ impl Window {
     /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
+        self.observe_input_modality();
         self.last_input_modality == InputModality::Keyboard
     }
 
     /// Returns whether the last input event came from a touch screen.
     pub fn last_input_was_touch(&self) -> bool {
+        self.observe_input_modality();
         self.last_input_modality == InputModality::Touch
+    }
+
+    fn observe_input_modality(&self) {
+        // Event-handler reads have no rendering dependency. Frame ranges retain
+        // drawing-time reads when a cached view or deferred draw is replayed.
+        if let Some(view) = self.rendered_entity_stack.last() {
+            self.next_frame
+                .input_modality_dependencies
+                .borrow_mut()
+                .push(*view);
+        }
+    }
+
+    fn input_modality_changed(&mut self) {
+        self.input_modality_observers.clear();
+        self.input_modality_observers.extend(
+            self.rendered_frame
+                .input_modality_dependencies
+                .borrow()
+                .iter()
+                .copied(),
+        );
+        let observers = mem::take(&mut self.input_modality_observers);
+        for view in &observers {
+            self.mark_view_dirty(*view);
+        }
+        if !observers.is_empty() {
+            // A window property changed, not entity data: redraw the dependent
+            // branches without emitting unrelated entity-observer notifications.
+            self.invalidator.set_dirty(true);
+        }
+        self.input_modality_observers = observers;
     }
 
     /// The current state of the keyboard's capslock
@@ -4357,6 +4398,11 @@ impl Window {
 
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
         PrepaintStateIndex {
+            input_modality_dependencies_index: self
+                .next_frame
+                .input_modality_dependencies
+                .borrow()
+                .len(),
             hitboxes_index: self.next_frame.hitboxes.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
@@ -4367,6 +4413,15 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        self.next_frame
+            .input_modality_dependencies
+            .borrow_mut()
+            .extend_from_slice(
+                &self.rendered_frame.input_modality_dependencies.borrow()[range
+                    .start
+                    .input_modality_dependencies_index
+                    ..range.end.input_modality_dependencies_index],
+            );
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4420,6 +4475,11 @@ impl Window {
 
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
+            input_modality_dependencies_index: self
+                .next_frame
+                .input_modality_dependencies
+                .borrow()
+                .len(),
             scene_index: self.next_frame.scene.len(),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
@@ -4433,6 +4493,15 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        self.next_frame
+            .input_modality_dependencies
+            .borrow_mut()
+            .extend_from_slice(
+                &self.rendered_frame.input_modality_dependencies.borrow()[range
+                    .start
+                    .input_modality_dependencies_index
+                    ..range.end.input_modality_dependencies_index],
+            );
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -4611,6 +4680,10 @@ impl Window {
         let index = self.prepaint_index();
         let result = f(self);
         if result.is_err() {
+            self.next_frame
+                .input_modality_dependencies
+                .borrow_mut()
+                .truncate(index.input_modality_dependencies_index);
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame
                 .tooltip_requests
@@ -6068,7 +6141,7 @@ impl Window {
             _ => self.last_input_modality,
         };
         if self.last_input_modality != old_modality {
-            self.refresh();
+            self.input_modality_changed();
         }
 
         // Handlers may set this to false by calling `stop_propagation`.
@@ -10980,5 +11053,229 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+#[cfg(test)]
+mod input_modality_tests {
+    use crate::{
+        Context, Entity, InputEvent as _, IntoElement, ParentElement, Render, StyleRefinement,
+        Styled, TestAppContext, TouchEvent, TouchId, TouchPhase, Window, canvas, div, point,
+        prelude::*, px,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Clone, Copy)]
+    enum ReadPhase {
+        Render,
+        Prepaint,
+        Paint,
+        DeferredPrepaint,
+        DeferredPaint,
+        RolledBackPrepaint,
+    }
+
+    type Samples = Rc<Cell<(bool, bool)>>;
+    fn record(window: &Window, samples: &Samples) {
+        samples.set((
+            window.last_input_was_keyboard(),
+            window.last_input_was_touch(),
+        ));
+    }
+
+    struct Probe {
+        phase: Option<ReadPhase>,
+        renders: usize,
+        samples: Samples,
+    }
+    impl Render for Probe {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let phase = self.phase;
+            if matches!(phase, Some(ReadPhase::Render)) {
+                record(window, &self.samples);
+            }
+            let prepaint_samples = self.samples.clone();
+            let paint_samples = self.samples.clone();
+            canvas(
+                move |bounds, window, cx| {
+                    if matches!(phase, Some(ReadPhase::RolledBackPrepaint)) {
+                        let result: Result<(), ()> = window.transact(|window| {
+                            record(window, &prepaint_samples);
+                            Err(())
+                        });
+                        assert!(result.is_err());
+                    }
+                    if matches!(phase, Some(ReadPhase::Prepaint)) {
+                        record(window, &prepaint_samples);
+                    }
+                    if matches!(
+                        phase,
+                        Some(ReadPhase::DeferredPrepaint | ReadPhase::DeferredPaint)
+                    ) {
+                        let prepaint = prepaint_samples.clone();
+                        let paint = prepaint_samples.clone();
+                        let mut deferred = canvas(
+                            move |_, window, _| {
+                                if matches!(phase, Some(ReadPhase::DeferredPrepaint)) {
+                                    record(window, &prepaint);
+                                }
+                            },
+                            move |_, (), window, _| {
+                                if matches!(phase, Some(ReadPhase::DeferredPaint)) {
+                                    record(window, &paint);
+                                }
+                            },
+                        )
+                        .size(px(10.))
+                        .into_any_element();
+                        deferred.layout_as_root(crate::size(px(10.), px(10.)).into(), window, cx);
+                        window.defer_draw(deferred, bounds.origin, 1, None);
+                    }
+                },
+                move |_, (), window, _| {
+                    if matches!(phase, Some(ReadPhase::Paint)) {
+                        record(window, &paint_samples);
+                    }
+                },
+            )
+            .size(px(10.))
+        }
+    }
+    struct CachedParent(Entity<Probe>);
+    impl Render for CachedParent {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.0
+                    .clone()
+                    .cached(StyleRefinement::default().size(px(20.))),
+            )
+        }
+    }
+    struct Root {
+        parent: Entity<CachedParent>,
+        independent: Entity<Probe>,
+        show_reader: bool,
+    }
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(
+                    self.independent
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(20.))),
+                )
+                .when(self.show_reader, |el| {
+                    el.child(
+                        self.parent
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(20.))),
+                    )
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn input_modality_tracks_drawing_reads_through_cached_and_deferred_replay(
+        cx: &mut TestAppContext,
+    ) {
+        for phase in [
+            ReadPhase::Render,
+            ReadPhase::Prepaint,
+            ReadPhase::Paint,
+            ReadPhase::DeferredPrepaint,
+            ReadPhase::DeferredPaint,
+            ReadPhase::RolledBackPrepaint,
+        ] {
+            let samples = Rc::new(Cell::new((false, false)));
+            let reader = cx.new(|_| Probe {
+                phase: Some(phase),
+                renders: 0,
+                samples: samples.clone(),
+            });
+            let independent = cx.new(|_| Probe {
+                phase: None,
+                renders: 0,
+                samples: Rc::default(),
+            });
+            let parent = cx.new(|_| CachedParent(reader.clone()));
+            let (root, cx) = cx.add_window_view(|_, _| Root {
+                parent,
+                independent: independent.clone(),
+                show_reader: true,
+            });
+            cx.run_until_parked();
+            let baseline = cx.update(|_, cx| independent.read(cx).renders);
+            assert_eq!(samples.get(), (false, false));
+
+            // Preserve reads even when both nested cached views replay on an unrelated redraw.
+            for expected in [(true, false), (false, false), (false, true), (true, false)] {
+                root.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                if expected.0 {
+                    cx.simulate_keystrokes("a");
+                } else if expected.1 {
+                    cx.update(|window, cx| {
+                        window.dispatch_event(
+                            TouchEvent {
+                                id: TouchId(10),
+                                phase: TouchPhase::Started,
+                                position: point(px(200.), px(200.)),
+                                predicted_position: None,
+                                force: None,
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                    });
+                } else {
+                    cx.simulate_mouse_move(
+                        point(px(200.), px(200.)),
+                        None,
+                        crate::Modifiers::none(),
+                    );
+                }
+                cx.run_until_parked();
+                let expected = if matches!(phase, ReadPhase::RolledBackPrepaint) {
+                    (false, false)
+                } else {
+                    expected
+                };
+                assert_eq!(samples.get(), expected);
+                cx.update(|_, cx| {
+                    assert_eq!(
+                        independent.read(cx).renders,
+                        baseline,
+                        "independent cached view must not render for modality changes"
+                    )
+                });
+            }
+            root.update(cx, |root, cx| {
+                root.show_reader = false;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let removed_renders = cx.update(|_, cx| reader.read(cx).renders);
+            cx.simulate_mouse_move(point(px(201.), px(201.)), None, crate::Modifiers::none());
+            cx.simulate_keystrokes("b");
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(
+                    reader.read(cx).renders,
+                    removed_renders,
+                    "unmounted live views must lose their dependency"
+                );
+                assert_eq!(independent.read(cx).renders, baseline);
+                window.refresh();
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                assert!(
+                    independent.read(cx).renders > baseline,
+                    "explicit refresh must still invalidate cached content"
+                )
+            });
+        }
     }
 }
